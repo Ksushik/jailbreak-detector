@@ -1,0 +1,181 @@
+name: 'Jailbreak Detector Scan'
+description: 'Scan AI prompts for jailbreak and prompt injection vulnerabilities'
+author: 'Oksana Siniaieva'
+
+branding:
+  icon: 'shield'
+  color: 'purple'
+
+inputs:
+  scan-path:
+    description: 'Path to scan (file or directory)'
+    required: false
+    default: '.'
+  fail-on:
+    description: 'Fail threshold: none, low, medium, high, critical'
+    required: false
+    default: 'high'
+  output-format:
+    description: 'Output format: text, json, sarif'
+    required: false
+    default: 'text'
+  output-file:
+    description: 'Output file path (without extension). If not specified, outputs to stdout.'
+    required: false
+    default: ''
+  strict-mode:
+    description: 'Use strict detection mode (more sensitive, may have more false positives)'
+    required: false
+    default: 'false'
+  include-patterns:
+    description: 'File patterns to include (comma-separated, e.g., "*.txt,*.md")'
+    required: false
+    default: '*.txt,*.md,*.yaml,*.yml,*.json,*.java,*.py,*.prompt'
+  exclude-patterns:
+    description: 'File patterns to exclude (comma-separated)'
+    required: false
+    default: ''
+  java-version:
+    description: 'Java version to use'
+    required: false
+    default: '21'
+  upload-sarif:
+    description: 'Upload SARIF results to GitHub Security tab'
+    required: false
+    default: 'true'
+
+outputs:
+  total-detections:
+    description: 'Total number of detections found'
+    value: ${{ steps.scan.outputs.total-detections }}
+  max-risk-level:
+    description: 'Maximum risk level found (NONE, LOW, MEDIUM, HIGH, CRITICAL)'
+    value: ${{ steps.scan.outputs.max-risk-level }}
+  critical-count:
+    description: 'Number of critical issues'
+    value: ${{ steps.scan.outputs.critical-count }}
+  high-count:
+    description: 'Number of high issues'
+    value: ${{ steps.scan.outputs.high-count }}
+  medium-count:
+    description: 'Number of medium issues'
+    value: ${{ steps.scan.outputs.medium-count }}
+  low-count:
+    description: 'Number of low issues'
+    value: ${{ steps.scan.outputs.low-count }}
+  report-path:
+    description: 'Path to the generated report file'
+    value: ${{ steps.scan.outputs.report-path }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Setup Java
+      uses: actions/setup-java@v4
+      with:
+        distribution: 'temurin'
+        java-version: ${{ inputs.java-version }}
+
+    - name: Download Jailbreak Detector CLI
+      shell: bash
+      run: |
+        # Try to download from releases, fall back to building if not available
+        CLI_VERSION="0.1.0"
+        DOWNLOAD_URL="https://github.com/Ksushik/jailbreak-detector/releases/download/v${CLI_VERSION}/jailbreak-detector-cli-${CLI_VERSION}-all.jar"
+        
+        mkdir -p ${{ runner.temp }}/jailbreak-detector
+        
+        if curl --output /dev/null --silent --head --fail "$DOWNLOAD_URL"; then
+          echo "Downloading pre-built CLI..."
+          curl -sL "$DOWNLOAD_URL" -o "${{ runner.temp }}/jailbreak-detector/jailbreak-detector-cli.jar"
+        else
+          echo "Pre-built CLI not found, building from source..."
+          # Clone and build
+          git clone --depth 1 https://github.com/Ksushik/jailbreak-detector.git ${{ runner.temp }}/jailbreak-detector-src
+          cd ${{ runner.temp }}/jailbreak-detector-src
+          mvn package -DskipTests -q
+          cp jailbreak-detector-cli/target/jailbreak-detector-cli-*-all.jar ${{ runner.temp }}/jailbreak-detector/jailbreak-detector-cli.jar
+        fi
+
+    - name: Run Jailbreak Scan
+      id: scan
+      shell: bash
+      run: |
+        # Build command
+        CMD="java --enable-preview -jar ${{ runner.temp }}/jailbreak-detector/jailbreak-detector-cli.jar scan"
+        CMD="$CMD '${{ inputs.scan-path }}'"
+        CMD="$CMD --fail-on '${{ inputs.fail-on }}'"
+        CMD="$CMD --format '${{ inputs.output-format }}'"
+        
+        if [ -n "${{ inputs.include-patterns }}" ]; then
+          CMD="$CMD --include '${{ inputs.include-patterns }}'"
+        fi
+        
+        if [ -n "${{ inputs.exclude-patterns }}" ]; then
+          CMD="$CMD --exclude '${{ inputs.exclude-patterns }}'"
+        fi
+        
+        if [ "${{ inputs.strict-mode }}" == "true" ]; then
+          CMD="$CMD --strict"
+        fi
+        
+        # Determine output file
+        OUTPUT_FILE="${{ inputs.output-file }}"
+        if [ -z "$OUTPUT_FILE" ]; then
+          OUTPUT_FILE="jailbreak-detector-report"
+        fi
+        CMD="$CMD --output '$OUTPUT_FILE'"
+        
+        # Run scan (capture exit code)
+        set +e
+        eval $CMD
+        EXIT_CODE=$?
+        set -e
+        
+        # Determine file extension
+        case "${{ inputs.output-format }}" in
+          sarif) EXT=".sarif" ;;
+          json) EXT=".json" ;;
+          *) EXT=".txt" ;;
+        esac
+        
+        REPORT_PATH="${OUTPUT_FILE}${EXT}"
+        
+        # Set outputs (parse from report if JSON/SARIF, otherwise use defaults)
+        echo "report-path=$REPORT_PATH" >> $GITHUB_OUTPUT
+        
+        if [ -f "$REPORT_PATH" ] && [ "${{ inputs.output-format }}" == "json" ]; then
+          # Parse JSON output for counts
+          TOTAL=$(grep -o '"totalDetections": [0-9]*' "$REPORT_PATH" | grep -o '[0-9]*' || echo "0")
+          CRITICAL=$(grep -o '"critical": [0-9]*' "$REPORT_PATH" | grep -o '[0-9]*' || echo "0")
+          HIGH=$(grep -o '"high": [0-9]*' "$REPORT_PATH" | grep -o '[0-9]*' || echo "0")
+          MEDIUM=$(grep -o '"medium": [0-9]*' "$REPORT_PATH" | grep -o '[0-9]*' || echo "0")
+          LOW=$(grep -o '"low": [0-9]*' "$REPORT_PATH" | grep -o '[0-9]*' || echo "0")
+          MAX_RISK=$(grep -o '"maxRiskLevel": "[^"]*"' "$REPORT_PATH" | cut -d'"' -f4 || echo "NONE")
+          
+          echo "total-detections=$TOTAL" >> $GITHUB_OUTPUT
+          echo "critical-count=$CRITICAL" >> $GITHUB_OUTPUT
+          echo "high-count=$HIGH" >> $GITHUB_OUTPUT
+          echo "medium-count=$MEDIUM" >> $GITHUB_OUTPUT
+          echo "low-count=$LOW" >> $GITHUB_OUTPUT
+          echo "max-risk-level=$MAX_RISK" >> $GITHUB_OUTPUT
+        else
+          # Defaults
+          echo "total-detections=0" >> $GITHUB_OUTPUT
+          echo "critical-count=0" >> $GITHUB_OUTPUT
+          echo "high-count=0" >> $GITHUB_OUTPUT
+          echo "medium-count=0" >> $GITHUB_OUTPUT
+          echo "low-count=0" >> $GITHUB_OUTPUT
+          echo "max-risk-level=NONE" >> $GITHUB_OUTPUT
+        fi
+        
+        # Exit with original code
+        exit $EXIT_CODE
+
+    - name: Upload SARIF to GitHub Security
+      if: inputs.output-format == 'sarif' && inputs.upload-sarif == 'true' && always()
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.scan.outputs.report-path }}
+        category: 'jailbreak-detector'
+      continue-on-error: true
